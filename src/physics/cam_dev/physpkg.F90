@@ -2918,6 +2918,7 @@ subroutine phys_timestep_init(phys_state, cam_in, cam_out, pbuf2d)
   use prescribed_aero,     only: prescribed_aero_adv
   use aerodep_flx,         only: aerodep_flx_adv
   use aircraft_emit,       only: aircraft_emit_adv
+  use co2_cycle,           only: co2_cycle_adv
   use prescribed_volcaero, only: prescribed_volcaero_adv
   use prescribed_strataero,only: prescribed_strataero_adv
   use mo_apex,             only: mo_apex_init
@@ -2962,6 +2963,7 @@ subroutine phys_timestep_init(phys_state, cam_in, cam_out, pbuf2d)
   call prescribed_ghg_adv(phys_state, pbuf2d)
   call prescribed_aero_adv(phys_state, pbuf2d)
   call aircraft_emit_adv(phys_state, pbuf2d)
+  call co2_cycle_adv(phys_state, pbuf2d)   ! read/interpolate the co2 flux data (ocn, fuel)
   call prescribed_volcaero_adv(phys_state, pbuf2d)
   call prescribed_strataero_adv(phys_state, pbuf2d)
 

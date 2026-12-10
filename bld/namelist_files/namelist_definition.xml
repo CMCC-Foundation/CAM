@@ -1840,6 +1840,48 @@ If TRUE read co2 aircraft flux from file.
 Default: set by build-namelist
 </entry>
 
+<entry id="co2flux_ocn_specifier" type="char*256" category="co2_cycle"
+       group="co2_cycle_nl" valid_values="" >
+Aircraft-style specifier of the CO2 flux from ocn, 'variable -> /path/to/file.nc'.
+Takes precedence over co2flux_ocn_file. Requires co2_readFlux_ocn = .true.
+The file needs an integer date(time) variable (and optionally datesec).
+Default: none
+</entry>
+
+<entry id="co2flux_fuel_specifier" type="char*256" category="co2_cycle"
+       group="co2_cycle_nl" valid_values="" >
+Aircraft-style specifier of the CO2 flux from fossil fuel, 'variable -> /path/to/file.nc'.
+Takes precedence over co2flux_fuel_file. Requires co2_readFlux_fuel = .true.
+The file needs an integer date(time) variable (and optionally datesec).
+Default: none
+</entry>
+
+<entry id="co2flux_ocn_type" type="char*24" category="co2_cycle"
+       group="co2_cycle_nl" valid_values="SERIAL,CYCLICAL" >
+How the CO2 ocn flux file is read: SERIAL follows the model date; CYCLICAL cycles
+over the records of year co2flux_ocn_cycle_yr.
+Default: SERIAL
+</entry>
+
+<entry id="co2flux_ocn_cycle_yr" type="integer" category="co2_cycle"
+       group="co2_cycle_nl" valid_values="" >
+Cycle year of the CO2 ocn flux file for co2flux_ocn_type = 'CYCLICAL' (> 0 required).
+Default: 0
+</entry>
+
+<entry id="co2flux_fuel_type" type="char*24" category="co2_cycle"
+       group="co2_cycle_nl" valid_values="SERIAL,CYCLICAL" >
+How the CO2 fossil fuel flux file is read: SERIAL follows the model date; CYCLICAL
+cycles over the records of year co2flux_fuel_cycle_yr.
+Default: SERIAL
+</entry>
+
+<entry id="co2flux_fuel_cycle_yr" type="integer" category="co2_cycle"
+       group="co2_cycle_nl" valid_values="" >
+Cycle year of the CO2 fossil fuel flux file for co2flux_fuel_type = 'CYCLICAL' (> 0 required).
+Default: 0
+</entry>
+
 <entry id="co2flux_ocn_file" type="char*256" input_pathname="abs" category="co2_cycle"
        group="co2_cycle_nl" valid_values="" >
 Filepath for dataset containing CO2 flux from ocn.

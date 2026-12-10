@@ -6,6 +6,10 @@ module co2_cycle
 ! Provides distributions of CO2_LND, CO2_OCN, CO2_FF, CO2
 ! Surface flux from CO2_LND and CO2_OCN can be provided by the flux coupler.
 ! Surface flux from CO2_FFF and CO2_OCN can be read from a file.
+! The files are read with the tracer_data infrastructure (see co2_data_flux),
+! in the same way as the aircraft emissions (aircraft_emit).  The data are
+! advanced once per physics time step by co2_cycle_adv, called from
+! phys_timestep_init.
 !
 ! Author: Jeff Lee, Keith Lindsay
 !
@@ -28,8 +32,9 @@ module co2_cycle
    public co2_implements_cnst           ! returns true if consituent is implemented by this package
    public co2_init_cnst                 ! initialize mixing ratios if not read from initial file
    public co2_init                      ! initialize (history) variables
-   public co2_time_interp_ocn           ! time interpolate co2 flux
-   public co2_time_interp_fuel          ! time interpolate co2 flux
+   public co2_cycle_adv                 ! advance (read and time interpolate) the co2 flux data
+   public co2_time_interp_ocn           ! kept for compatibility: the data are advanced by co2_cycle_adv
+   public co2_time_interp_fuel          ! kept for compatibility: the data are advanced by co2_cycle_adv
    public co2_cycle_set_ptend           ! set tendency from aircraft emissions
 
    ! Public data
@@ -48,8 +53,22 @@ module co2_cycle
    logical :: co2_readFlux_ocn      = .false.         ! true => read ocn      co2 flux from date file, namelist variable
    logical :: co2_readFlux_fuel     = .false.         ! true => read fuel     co2 flux from date file, namelist variable
    logical :: co2_readFlux_aircraft = .false.         ! true => read aircraft co2 flux from date file, namelist variable
-   character(len=cl) :: co2flux_ocn_file  = 'unset' ! co2 flux from ocn
-   character(len=cl) :: co2flux_fuel_file = 'unset' ! co2 flux from fossil fuel
+   ! Flux files, aircraft-style specifiers:  'variable -> /path/to/file.nc'
+   ! A non-blank specifier takes precedence over the co2flux_*_file option, which is
+   ! kept for compatibility (the variable name is then 'CO2_flux').
+   character(len=cl) :: co2flux_ocn_specifier  = ''       ! co2 flux from ocn:         'var -> file'
+   character(len=cl) :: co2flux_fuel_specifier = ''       ! co2 flux from fossil fuel: 'var -> file'
+   character(len=cl) :: co2flux_ocn_file  = 'unset'       ! (compatibility) co2 flux file from ocn
+   character(len=cl) :: co2flux_fuel_file = 'unset'       ! (compatibility) co2 flux file from fossil fuel
+   character(len=cl) :: co2flux_ocn_var   = 'CO2_flux'    ! variable name in the ocn file (from specifier)
+   character(len=cl) :: co2flux_fuel_var  = 'CO2_flux'    ! variable name in the fuel file (from specifier)
+   ! How the flux files are read by tracer_data:
+   !   'SERIAL'   : follow the model date (e.g. historical runs)
+   !   'CYCLICAL' : cycle over the records of year co2flux_*_cycle_yr (e.g. piControl)
+   character(len=24) :: co2flux_ocn_type       = 'SERIAL'
+   integer           :: co2flux_ocn_cycle_yr   = 0     ! required (> 0) for CYCLICAL only
+   character(len=24) :: co2flux_fuel_type      = 'SERIAL'
+   integer           :: co2flux_fuel_cycle_yr  = 0     ! required (> 0) for CYCLICAL only
 
    !-------------------------------------------------------------------------------
    ! new constituents
@@ -82,7 +101,7 @@ subroutine co2_cycle_readnl(nlfile)
    use namelist_utils,  only: find_group_name
    use units,           only: getunit, freeunit
    use spmd_utils,      only: masterproc
-   use spmd_utils,      only: mpicom, mstrid=>masterprocid, mpi_logical, mpi_character
+   use spmd_utils,      only: mpicom, mstrid=>masterprocid, mpi_logical, mpi_character, mpi_integer
    use cam_logfile,     only: iulog
    use cam_abortutils,  only: endrun
    use chem_surfvals,   only: flbc_list
@@ -98,7 +117,10 @@ subroutine co2_cycle_readnl(nlfile)
    character(len=16)  :: flbc_list_wrk(pcnst) = ''
 
    namelist /co2_cycle_nl/ co2_flag, co2_readFlux_ocn, co2_readFlux_fuel, co2_readFlux_aircraft, &
-                           co2flux_ocn_file, co2flux_fuel_file
+                           co2flux_ocn_specifier, co2flux_fuel_specifier,                        &
+                           co2flux_ocn_file, co2flux_fuel_file,                                  &
+                           co2flux_ocn_type, co2flux_ocn_cycle_yr,                               &
+                           co2flux_fuel_type, co2flux_fuel_cycle_yr
    !----------------------------------------------------------------------------
 
    if (masterproc) then
@@ -124,12 +146,36 @@ subroutine co2_cycle_readnl(nlfile)
    if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2_readFlux_fuel")
    call mpi_bcast(co2_readFlux_aircraft,                  1,   mpi_logical,   mstrid, mpicom, ierr)
    if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2_readFlux_aircraft")
+   call mpi_bcast(co2flux_ocn_specifier,  len(co2flux_ocn_specifier),  mpi_character, mstrid, mpicom, ierr)
+   if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_ocn_specifier")
+   call mpi_bcast(co2flux_fuel_specifier, len(co2flux_fuel_specifier), mpi_character, mstrid, mpicom, ierr)
+   if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_fuel_specifier")
    call mpi_bcast(co2flux_ocn_file,   len(co2flux_ocn_file),   mpi_character, mstrid, mpicom, ierr)
    if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_ocn_file")
    call mpi_bcast(co2flux_fuel_file, len(co2flux_fuel_file),   mpi_character, mstrid, mpicom, ierr)
    if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_fuel_file")
+   call mpi_bcast(co2flux_ocn_type,   len(co2flux_ocn_type),   mpi_character, mstrid, mpicom, ierr)
+   if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_ocn_type")
+   call mpi_bcast(co2flux_ocn_cycle_yr,                   1,   mpi_integer,   mstrid, mpicom, ierr)
+   if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_ocn_cycle_yr")
+   call mpi_bcast(co2flux_fuel_type,  len(co2flux_fuel_type),  mpi_character, mstrid, mpicom, ierr)
+   if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_fuel_type")
+   call mpi_bcast(co2flux_fuel_cycle_yr,                  1,   mpi_integer,   mstrid, mpicom, ierr)
+   if (ierr /= 0) call endrun(subname//": FATAL: mpi_bcast: co2flux_fuel_cycle_yr")
 
    if (.not. co2_flag) return
+
+   ! Aircraft-style specifiers 'variable -> file': they set the file and the variable name
+   call parse_flux_specifier('ocn',  co2_readFlux_ocn,  co2flux_ocn_specifier,  co2flux_ocn_file,  co2flux_ocn_var)
+   call parse_flux_specifier('fuel', co2_readFlux_fuel, co2flux_fuel_specifier, co2flux_fuel_file, co2flux_fuel_var)
+
+   ! Consistency check of the options used to read the flux files with tracer_data
+   if (co2_readFlux_ocn) then
+      call check_flux_options('ocn', co2flux_ocn_file, co2flux_ocn_type, co2flux_ocn_cycle_yr)
+   end if
+   if (co2_readFlux_fuel) then
+      call check_flux_options('fuel', co2flux_fuel_file, co2flux_fuel_type, co2flux_fuel_cycle_yr)
+   end if
 
    ! Consistency check
    if (co2_readFlux_ocn .and. active_Faoo_fco2_ocn) then
@@ -364,13 +410,16 @@ subroutine co2_init
       call add_default('TM'//trim(cnst_name(mm)), 1, ' ')
    end do
 
-   ! Read flux data
+   ! Set up the reading of the flux data with tracer_data.  The first read
+   ! and the time interpolation are done by co2_cycle_adv (phys_timestep_init).
    if (co2_readFlux_ocn) then
-      call co2_data_flux_init ( co2flux_ocn_file,  'CO2_flux', data_flux_ocn )
+      call co2_data_flux_init ( co2flux_ocn_file,  co2flux_ocn_var,  'co2flux_ocn',  &
+                                co2flux_ocn_type,  co2flux_ocn_cycle_yr,  data_flux_ocn )
    end if
 
    if (co2_readFlux_fuel) then
-      call co2_data_flux_init ( co2flux_fuel_file, 'CO2_flux', data_flux_fuel )
+      call co2_data_flux_init ( co2flux_fuel_file, co2flux_fuel_var, 'co2flux_fuel', &
+                                co2flux_fuel_type, co2flux_fuel_cycle_yr, data_flux_fuel )
    end if
 
    ! Find and store the aircraft CO2 index
@@ -381,23 +430,51 @@ end subroutine co2_init
 
 !===============================================================================
 
-subroutine co2_time_interp_ocn
+subroutine co2_cycle_adv(state, pbuf2d)
 
 !-------------------------------------------------------------------------------
-! Purpose: Time interpolate co2 flux to current time.
-!          Read in new monthly data if necessary
+! Purpose: Read in new data, if necessary, and time interpolate the co2 fluxes
+!          from the ocean and from fossil fuel to the current time.
+!          Called once per time step from phys_timestep_init (as
+!          aircraft_emit_adv), i.e. before the fluxes are used by the
+!          atmosphere-coupler import code (data_flux_*%co2flx).
 !-------------------------------------------------------------------------------
 
-   use time_manager,   only: is_first_step
+   use physics_types,  only: physics_state
+   use physics_buffer, only: physics_buffer_desc
+   use ppgrid,         only: begchunk, endchunk
    use co2_data_flux,  only: co2_data_flux_advance
+
+   ! Arguments
+   type(physics_state),       intent(in) :: state(begchunk:endchunk)
+   type(physics_buffer_desc), pointer    :: pbuf2d(:,:)
 
    !----------------------------------------------------------------------------
 
    if (.not. co2_flag) return
 
-   if (co2_readFlux_ocn)  then
-      call co2_data_flux_advance ( data_flux_ocn )
+   if (co2_readFlux_ocn) then
+      call co2_data_flux_advance ( data_flux_ocn, state, pbuf2d )
    endif
+
+   if (co2_readFlux_fuel) then
+      call co2_data_flux_advance ( data_flux_fuel, state, pbuf2d )
+   endif
+
+end subroutine co2_cycle_adv
+
+!===============================================================================
+
+subroutine co2_time_interp_ocn
+
+!-------------------------------------------------------------------------------
+! Purpose: kept for compatibility with the callers in atm_import_export.
+!          The ocean flux data are now read and time interpolated by
+!          co2_cycle_adv, called from phys_timestep_init, which is executed
+!          before the import of the coupler fields in every time step.
+!-------------------------------------------------------------------------------
+
+   return
 
 end subroutine co2_time_interp_ocn
 
@@ -406,22 +483,108 @@ end subroutine co2_time_interp_ocn
 subroutine co2_time_interp_fuel
 
 !-------------------------------------------------------------------------------
-! Purpose: Time interpolate co2 flux to current time.
-!          Read in new monthly data if necessary
+! Purpose: kept for compatibility with the callers in atm_import_export.
+!          The fossil fuel flux data are now read and time interpolated by
+!          co2_cycle_adv (see co2_time_interp_ocn).
 !-------------------------------------------------------------------------------
 
-   use time_manager,   only: is_first_step
-   use co2_data_flux,  only: co2_data_flux_advance
-
-   !----------------------------------------------------------------------------
-
-   if (.not. co2_flag) return
-
-   if (co2_readFlux_fuel) then
-      call co2_data_flux_advance ( data_flux_fuel )
-   endif
+   return
 
 end subroutine co2_time_interp_fuel
+
+!===============================================================================
+
+subroutine parse_flux_specifier(name, readflux, specifier, filename, varname)
+
+!-------------------------------------------------------------------------------
+! Purpose: decode an aircraft-style specifier  'variable -> /path/to/file.nc'
+! into the file name and the variable name.  A blank specifier is ignored (the
+! co2flux_*_file option and the variable name 'CO2_flux' are then used).
+!-------------------------------------------------------------------------------
+
+   use cam_abortutils, only: endrun
+
+   ! Arguments
+   character(len=*), intent(in)    :: name       ! 'ocn' | 'fuel'
+   logical,          intent(in)    :: readflux   ! co2_readFlux_ocn | co2_readFlux_fuel
+   character(len=*), intent(in)    :: specifier
+   character(len=*), intent(inout) :: filename
+   character(len=*), intent(inout) :: varname
+
+   ! Local variables
+   integer :: i
+   character(len=*), parameter :: subname = 'co2_cycle_readnl'
+   !----------------------------------------------------------------------------
+
+   if (len_trim(specifier) == 0) return
+
+   if (.not. readflux) then
+      call endrun(subname//': ERROR: co2flux_'//trim(name)//'_specifier is set but co2_readFlux_'// &
+                  trim(name)//' is .false.')
+   end if
+
+   i = index(specifier, '->')
+   if (i < 2) then
+      call endrun(subname//': ERROR: invalid co2flux_'//trim(name)//'_specifier "'//trim(specifier)// &
+                  '" (expected: variable -> file)')
+   end if
+
+   varname  = trim(adjustl(specifier(:i-1)))
+   filename = trim(adjustl(specifier(i+2:)))
+
+   if (len_trim(varname) == 0 .or. len_trim(filename) == 0) then
+      call endrun(subname//': ERROR: invalid co2flux_'//trim(name)//'_specifier "'//trim(specifier)// &
+                  '" (expected: variable -> file)')
+   end if
+
+   if (masterproc) then
+      write(iulog,*) subname//': co2flux_'//trim(name)//'_specifier: variable = ', trim(varname)
+      write(iulog,*) subname//': co2flux_'//trim(name)//'_specifier: file     = ', trim(filename)
+   end if
+
+end subroutine parse_flux_specifier
+
+!===============================================================================
+
+subroutine check_flux_options(name, filename, data_type, cycle_yr)
+
+!-------------------------------------------------------------------------------
+! Purpose: check the namelist options used to read a flux file
+!-------------------------------------------------------------------------------
+
+   use cam_abortutils, only: endrun
+
+   ! Arguments
+   character(len=*), intent(in) :: name       ! 'ocn' | 'fuel'
+   character(len=*), intent(in) :: filename
+   character(len=*), intent(in) :: data_type
+   integer,          intent(in) :: cycle_yr
+
+   character(len=*), parameter :: subname = 'co2_cycle_readnl'
+   !----------------------------------------------------------------------------
+
+   if (len_trim(filename) == 0 .or. trim(filename) == 'unset') then
+      call endrun(subname//': ERROR: co2_readFlux_'//trim(name)//' is set but neither co2flux_'// &
+                  trim(name)//'_specifier nor co2flux_'//trim(name)//'_file is')
+   end if
+
+   select case (trim(data_type))
+   case ('SERIAL')
+      if (cycle_yr /= 0) then
+         call endrun(subname//': ERROR: co2flux_'//trim(name)//'_cycle_yr can be set only for '// &
+                     'co2flux_'//trim(name)//'_type = CYCLICAL')
+      end if
+   case ('CYCLICAL')
+      if (cycle_yr <= 0) then
+         call endrun(subname//': ERROR: co2flux_'//trim(name)//'_type = CYCLICAL requires '// &
+                     'co2flux_'//trim(name)//'_cycle_yr > 0')
+      end if
+   case default
+      call endrun(subname//': ERROR: invalid co2flux_'//trim(name)//'_type '//trim(data_type)// &
+                  ' (valid: SERIAL | CYCLICAL)')
+   end select
+
+end subroutine check_flux_options
 
 !===============================================================================
 

@@ -1,12 +1,37 @@
 module co2_data_flux
 
 !-------------------------------------------------------------------------------
-! utilities for reading and interpolating co2 surface fluxes
+! Utilities for reading and interpolating CO2 surface fluxes (fossil fuel, ocean)
+! from a data file.
+!
+! The file handling is delegated to the tracer_data infrastructure, in the same
+! way as it is done for the aircraft emissions (aircraft_emit) and for the
+! surface emissions (mo_srf_emissions):
+!
+!    trcdata_init    -> open the file, find the variable, set up the time records
+!    advance_trcdata -> read new records if needed and interpolate in time
+!
+! The data are 2-D surface fields, so they are held in the trfld%data array
+! (pcols,1,begchunk:endchunk) and not in the physics buffer
+! (file%in_pbuf = .false.).  The interpolated flux is also copied to the
+! co2flx(pcols,begchunk:endchunk) array, which is the interface used by the
+! atmosphere-coupler import code (atm_import_export).
+!
+! Differences with respect to the previous version of this module:
+!   - the time handling is done by tracer_data (linear interpolation in time
+!     between the records of the file), instead of the time_coordinate class
+!   - data_type = 'SERIAL' (follow the model date) or 'CYCLICAL' (cycle over the
+!     records of the year data_cycle_yr) is selected through the namelist
+!   - co2_data_flux_advance needs the physics state and the physics buffer
+!     (it is called from phys_timestep_init, through co2_cycle_adv)
+!   - the file may be on the physics grid (ncol, as for SE) or lat/lon
 !-------------------------------------------------------------------------------
 
-   use shr_kind_mod,     only: r8 => shr_kind_r8, cl => shr_kind_cl
-   use input_data_utils, only: time_coordinate
-   use cam_abortutils,   only: endrun
+   use shr_kind_mod,   only: r8 => shr_kind_r8, cl => shr_kind_cl, cs => shr_kind_cs
+   use cam_abortutils, only: endrun
+   use cam_logfile,    only: iulog
+   use spmd_utils,     only: masterproc
+   use tracer_data,    only: trfld, trfile, trcdata_init, advance_trcdata
 
    implicit none
    private
@@ -21,141 +46,170 @@ module co2_data_flux
 !-------------------------------------------------------------------------------
 
    type :: co2_data_flux_type
-      character(len=cl)     :: filename
-      character(len=cl)     :: varname
-      logical               :: initialized
-      type(time_coordinate) :: time_coord
-      real(r8), pointer     :: co2bdy(:,:,:)   ! bracketing data     (pcols,begchunk:endchunk,2)
-      real(r8), pointer     :: co2flx(:,:)     ! Interpolated output (pcols,begchunk:endchunk)
+      character(len=cl)    :: filename     = ''        ! netCDF data file
+      character(len=cs)    :: varname      = ''        ! variable name in the data file
+      character(len=cs)    :: fldname      = ''        ! field name used by tracer_data
+      character(len=cs)    :: units        = ''        ! units of the variable in the file
+      character(len=24)    :: data_type    = 'SERIAL'  ! 'SERIAL' | 'CYCLICAL'
+      integer              :: data_cycle_yr = 0        ! cycle year (CYCLICAL only)
+      logical              :: initialized  = .false.
+      type(trfld), pointer :: fields(:)    => null()   ! tracer_data field (1 element)
+      type(trfile)         :: file                     ! tracer_data file description
+      real(r8), pointer    :: co2flx(:,:)  => null()   ! Interpolated output (pcols,begchunk:endchunk)
    end type co2_data_flux_type
-
-   ! dimension names for physics grid (physgrid)
-   logical           :: dimnames_set = .false.
-   character(len=8)  :: dim1name, dim2name
 
 !===============================================================================
 contains
 !===============================================================================
 
-subroutine co2_data_flux_init (input_file, varname, xin)
+subroutine co2_data_flux_init (input_file, varname, fldname, data_type, data_cycle_yr, xin)
 
 !-------------------------------------------------------------------------------
-! Initialize co2_data_flux_type instance
-!   including initial read of input and interpolation to the current timestep
+! Initialize a co2_data_flux_type instance
+!   - input_file    : netCDF file with the flux
+!   - varname       : name of the flux variable in the file (e.g. 'CO2_flux')
+!   - fldname       : name of the field in tracer_data (any unique string)
+!   - data_type     : 'SERIAL'   the file is read following the model date
+!                     'CYCLICAL' the records of the year data_cycle_yr are cycled
+!   - data_cycle_yr : cycle year, required (> 0) for CYCLICAL only
 !-------------------------------------------------------------------------------
 
-   use ioFileMod,        only: getfil
    use ppgrid,           only: begchunk, endchunk, pcols
-   use cam_grid_support, only: cam_grid_id, cam_grid_check
-   use cam_grid_support, only: cam_grid_get_dim_names
 
    ! Arguments
    character(len=*),          intent(in)    :: input_file
    character(len=*),          intent(in)    :: varname
+   character(len=*),          intent(in)    :: fldname
+   character(len=*),          intent(in)    :: data_type
+   integer,                   intent(in)    :: data_cycle_yr
    type(co2_data_flux_type),  intent(inout) :: xin
 
    ! Local variables
-   integer  :: grid_id
-   real(r8) :: dtime
+   character(len=cl) :: specifier(1)
+   integer           :: cycle_yr
+   integer           :: astat
    character(len=*), parameter :: subname = 'co2_data_flux_init'
    !----------------------------------------------------------------------------
 
-   if (.not. dimnames_set) then
-      grid_id = cam_grid_id('physgrid')
-      if (.not. cam_grid_check(grid_id)) then
-         call endrun(subname // ': ERROR: no "physgrid" grid')
-      endif
-      call cam_grid_get_dim_names(grid_id, dim1name, dim2name)
-      dimnames_set = .true.
+   if (len_trim(input_file) == 0 .or. trim(input_file) == 'unset') then
+      call endrun(subname // ': ERROR: no data file specified for field ' // trim(fldname))
    end if
 
-   call getfil(input_file, xin%filename)
-   xin%varname = varname
-   xin%initialized = .false.
+   select case (trim(data_type))
+   case ('SERIAL')
+      if (data_cycle_yr /= 0) then
+         call endrun(subname // ': ERROR: the cycle year can be set only for data type CYCLICAL ('// &
+                     trim(fldname)//')')
+      end if
+      cycle_yr = 0
+   case ('CYCLICAL')
+      if (data_cycle_yr <= 0) then
+         call endrun(subname // ': ERROR: data type CYCLICAL requires a cycle year > 0 ('// &
+                     trim(fldname)//')')
+      end if
+      cycle_yr = data_cycle_yr
+   case default
+      call endrun(subname // ': ERROR: invalid data type "'//trim(data_type)// &
+                  '" (valid: SERIAL | CYCLICAL) for '//trim(fldname))
+   end select
 
-   dtime = 1.0_r8 - 200.0_r8 / 86400.0_r8
-   call xin%time_coord%initialize(input_file, delta_days=dtime)
+   xin%filename      = input_file
+   xin%varname       = varname
+   xin%fldname       = fldname
+   xin%data_type     = data_type
+   xin%data_cycle_yr = cycle_yr
+   xin%initialized   = .false.
 
-   allocate( xin%co2bdy(pcols,begchunk:endchunk,2), &
-             xin%co2flx(pcols,begchunk:endchunk)    )
+   ! tracer_data field specifier: 'field name:variable name in the file'
+   specifier(1) = trim(fldname) // ':' // trim(varname)
 
-   call co2_data_flux_advance(xin)
+   ! The data are surface fields kept in trfld%data, not in the physics buffer.
+   ! The fields array is allocated by trcdata_init (specify_fields), so it must
+   ! be nullified here.  Linear interpolation in time (file%stepTime = .false.).
+   nullify(xin%fields)
+   xin%file%stepTime = .false.
 
+   ! in_pbuf must be allocated for every field before the call to trcdata_init.
+   ! The number of fields is known (one) from the specifier.
+   allocate(xin%file%in_pbuf(1), stat=astat)
+   if (astat /= 0) then
+      call endrun(subname // ': ERROR: failed to allocate file%in_pbuf')
+   end if
+   xin%file%in_pbuf(:) = .false.
+
+   call trcdata_init( specifier, trim(input_file), '', '', xin%fields, xin%file, &
+                      .false., cycle_yr, 0, 0, trim(data_type) )
+
+   if (.not. associated(xin%fields)) then
+      call endrun(subname // ': ERROR: no field found for ' // trim(fldname))
+   end if
+   if (size(xin%fields) < 1) then
+      call endrun(subname // ': ERROR: no field found for ' // trim(fldname))
+   end if
+
+   xin%units = xin%fields(1)%units
+
+   allocate( xin%co2flx(pcols,begchunk:endchunk), stat=astat )
+   if (astat /= 0) then
+      call endrun(subname // ': ERROR: failed to allocate co2flx')
+   end if
+   xin%co2flx(:,:) = 0.0_r8
+
+   if (masterproc) then
+      write(iulog,*) ' '
+      write(iulog,*) subname // ': diagnostics'
+      write(iulog,*) '  field     = ', trim(fldname)
+      write(iulog,*) '  variable  = ', trim(varname)
+      write(iulog,*) '  file      = ', trim(input_file)
+      write(iulog,*) '  data type = ', trim(data_type)
+      if (trim(data_type) == 'CYCLICAL') write(iulog,*) '  cycle year = ', cycle_yr
+      write(iulog,*) '  units     = ', trim(xin%units)
+      write(iulog,*) ' '
+   end if
+
+   ! The first read and interpolation are done by co2_data_flux_advance,
+   ! called from phys_timestep_init (as for the aircraft emissions): the
+   ! physics state and the physics buffer are needed by advance_trcdata.
    xin%initialized = .true.
 
 end subroutine co2_data_flux_init
 
 !===============================================================================
 
-subroutine co2_data_flux_advance (xin)
+subroutine co2_data_flux_advance (xin, state, pbuf2d)
 
 !-------------------------------------------------------------------------------
 ! Advance the contents of a co2_data_flux_type instance
-!   including reading new data, if necessary
+!   including reading new data, if necessary, and time interpolation
 !-------------------------------------------------------------------------------
 
-   use cam_pio_utils,    only: cam_pio_openfile
-   use ncdio_atm,        only: infld
-   use pio,              only: file_desc_t, pio_nowrite, pio_closefile
-   use ppgrid,           only: begchunk, endchunk, pcols
+   use physics_types,  only: physics_state
+   use physics_buffer, only: physics_buffer_desc
+   use ppgrid,         only: begchunk, endchunk, pcols
 
    ! Arguments
-   type(co2_data_flux_type),  intent(inout) :: xin
+   type(co2_data_flux_type),   intent(inout) :: xin
+   type(physics_state),        intent(in)    :: state(begchunk:endchunk)
+   type(physics_buffer_desc),  pointer       :: pbuf2d(:,:)
 
    ! Local variables
+   integer :: c, ncol
    character(len=*), parameter :: subname = 'co2_data_flux_advance'
-   logical           :: read_data
-   integer           :: indx2_pre_adv
-   type(file_desc_t) :: fh_co2_data_flux
-   logical           :: found
-
    !----------------------------------------------------------------------------
 
-   read_data = xin%time_coord%read_more() .or. .not. xin%initialized
+   if (.not. xin%initialized) then
+      call endrun(subname // ': ERROR: ' // trim(xin%fldname) // ' is not initialized')
+   end if
 
-   indx2_pre_adv = xin%time_coord%indxs(2)
+   ! read more data if needed and interpolate it to the current model time
+   call advance_trcdata( xin%fields, xin%file, state, pbuf2d )
 
-   call xin%time_coord%advance()
-
-   if ( read_data ) then
-
-      call cam_pio_openfile(fh_co2_data_flux, trim(xin%filename), PIO_NOWRITE)
-
-      ! read time-level 1
-      ! skip the read if the needed vals are present in time-level 2
-      if (xin%initialized .and. xin%time_coord%indxs(1) == indx2_pre_adv) then
-         xin%co2bdy(:,:,1) = xin%co2bdy(:,:,2)
-      else
-         call infld(trim(xin%varname), fh_co2_data_flux, dim1name, dim2name, &
-              1, pcols, begchunk, endchunk, xin%co2bdy(:,:,1), found, &
-              gridname='physgrid', timelevel=xin%time_coord%indxs(1))
-         if (.not. found) then
-            call endrun(subname // ': ERROR: ' // trim(xin%varname) // ' not found')
-         endif
-      endif
-
-      ! read time-level 2
-      call infld(trim(xin%varname), fh_co2_data_flux, dim1name, dim2name, &
-           1, pcols, begchunk, endchunk, xin%co2bdy(:,:,2), found, &
-           gridname='physgrid', timelevel=xin%time_coord%indxs(2))
-      if (.not. found) then
-         call endrun(subname // ': ERROR: ' // trim(xin%varname) // ' not found')
-      endif
-
-      call pio_closefile(fh_co2_data_flux)
-   endif
-
-   ! interpolate between time-levels
-   ! If time:bounds is in the dataset, and the dataset calendar is compatible with CAM's,
-   ! then the time_coordinate class will produce time_coord%wghts(2) == 0.0,
-   ! generating fluxes that are piecewise constant in time.
-
-   if (xin%time_coord%wghts(2) == 0.0_r8) then
-      xin%co2flx(:,:) = xin%co2bdy(:,:,1)
-   else
-      xin%co2flx(:,:) = xin%co2bdy(:,:,1) + &
-           xin%time_coord%wghts(2) * (xin%co2bdy(:,:,2) - xin%co2bdy(:,:,1))
-   endif
+   ! copy the interpolated flux to the output array (file units are kept)
+   do c = begchunk, endchunk
+      ncol = state(c)%ncol
+      xin%co2flx(:ncol,c)    = xin%fields(1)%data(:ncol,1,c)
+      xin%co2flx(ncol+1:,c)  = 0.0_r8
+   end do
 
 end subroutine co2_data_flux_advance
 
